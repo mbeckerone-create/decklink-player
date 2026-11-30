@@ -31,6 +31,17 @@ final class PlayerModel: ObservableObject {
     @Published private(set) var driverVersion: String?
     @Published var errorMessage: String?
 
+    // Layout (custom sizing / video walls)
+    @Published var layout: VideoLayout = PlayerModel.loadSavedLayout() {
+        didSet {
+            frameSource.setLayout(layout)
+            if let data = try? JSONEncoder().encode(layout) {
+                UserDefaults.standard.set(data, forKey: Self.layoutDefaultsKey)
+            }
+        }
+    }
+    let preview: OutputPreview
+
     private var output: DLOutput?
     private let frameSource = FrameSource()
     private let audioTap = AudioTapProcessor()
@@ -45,6 +56,8 @@ final class PlayerModel: ObservableObject {
     private var chaseTime: CMTime = .zero
 
     init() {
+        preview = OutputPreview(source: frameSource)
+        frameSource.setLayout(layout)
         player.actionAtItemEnd = .pause
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
@@ -114,28 +127,25 @@ final class PlayerModel: ObservableObject {
             currentTime = 0
 
             if !outputActive { selectBestMode() }
+            if !layout.cropEnabled {
+                layout.crop = PixelRect(x: 0, y: 0, width: Int(fileSize.width), height: Int(fileSize.height))
+            }
             attachVideoOutput()
         } catch {
             errorMessage = "Couldn't open \(url.lastPathComponent): \(error.localizedDescription)"
         }
     }
 
-    /// (Re)create the AVPlayerItemVideoOutput so AVFoundation decodes straight to
-    /// 8-bit UYVY at the DeckLink mode's resolution.
+    /// Attach an AVPlayerItemVideoOutput that hands us full-resolution frames;
+    /// FrameSource does the crop/scale/position into the output raster.
     private func attachVideoOutput() {
         guard let item = player.currentItem else { return }
         if let old = videoOutput { item.remove(old) }
 
-        let mode = selectedMode
-        let width = mode?.width ?? Int(fileSize.width)
-        let height = mode?.height ?? Int(fileSize.height)
-        guard width > 0, height > 0 else { return }
-
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_422YpCbCr8,
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true,
         ])
         item.add(output)
         videoOutput = output
@@ -265,8 +275,14 @@ final class PlayerModel: ObservableObject {
     }
 
     private func modeChanged() {
-        attachVideoOutput()
+        frameSource.setOutputSize(outputSize)
         if outputActive { restartOutput() }
+    }
+
+    /// The output raster size: the selected DeckLink mode, or 1920×1080 with no device.
+    var outputSize: CGSize {
+        if let m = selectedMode { return CGSize(width: m.width, height: m.height) }
+        return CGSize(width: 1920, height: 1080)
     }
 
     /// Pick the mode matching the file's resolution and frame rate, falling back sensibly.
@@ -299,13 +315,14 @@ final class PlayerModel: ObservableObject {
         }
         let source = frameSource
         output.frameProvider = { hostTime in
-            source.pixelBuffer(forHostTime: hostTime).map { Unmanaged.passRetained($0) }
+            source.outputFrame(forHostTime: hostTime).map { Unmanaged.passRetained($0) }
         }
         frameSource.requestRefresh()
         do {
             try output.start(with: mode, enableAudio: sdiAudio)
             audioTap.output = output
             outputActive = true
+            preview.outputDriven = true
         } catch {
             outputActive = false
             errorMessage = error.localizedDescription
@@ -318,6 +335,7 @@ final class PlayerModel: ObservableObject {
         output?.stop()
         output?.frameProvider = nil
         outputActive = false
+        preview.outputDriven = false
         updateStatus()
     }
 
@@ -333,6 +351,77 @@ final class PlayerModel: ObservableObject {
         } else {
             status = "Output stopped"
         }
+    }
+
+    // MARK: - Layout
+
+    /// The rectangle the video currently occupies in the output (top-left origin).
+    var currentDestRect: PixelRect {
+        let src = fileSize == .zero ? outputSize : fileSize
+        let crop = layout.cropRect(sourceSize: src)
+        return PixelRect(layout.destRect(contentSize: crop.size, outputSize: outputSize))
+    }
+
+    func setScaleMode(_ mode: ScaleMode) {
+        guard mode != layout.mode else { return }
+        var l = layout
+        if mode == .custom { l.dest = currentDestRect } // start from what's on screen now
+        l.mode = mode
+        layout = l
+    }
+
+    /// Set the custom height from the width so the picture isn't distorted.
+    func matchDestAspect() {
+        let src = fileSize == .zero ? outputSize : fileSize
+        let crop = layout.cropRect(sourceSize: src)
+        guard crop.width > 0 else { return }
+        layout.dest.height = Int((CGFloat(layout.dest.width) * crop.height / crop.width).rounded())
+    }
+
+    func resetCrop() {
+        layout.crop = PixelRect(x: 0, y: 0, width: Int(fileSize.width), height: Int(fileSize.height))
+    }
+
+    func savePreset() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "Wall Layout.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let preset = LayoutPreset(layout: layout, modeID: selectedMode?.modeID, modeName: selectedMode?.name)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(preset).write(to: url)
+        } catch {
+            errorMessage = "Couldn't save preset: \(error.localizedDescription)"
+        }
+    }
+
+    func loadPreset() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let preset = try JSONDecoder().decode(LayoutPreset.self, from: Data(contentsOf: url))
+            layout = preset.layout
+            if let id = preset.modeID {
+                if modes.contains(where: { $0.modeID == id }) {
+                    selectedModeID = id
+                } else if let name = preset.modeName {
+                    errorMessage = "This preset was made for \(name), which the current device doesn't offer."
+                }
+            }
+        } catch {
+            errorMessage = "Couldn't load preset: \(error.localizedDescription)"
+        }
+    }
+
+    private static let layoutDefaultsKey = "videoLayout"
+
+    private static func loadSavedLayout() -> VideoLayout {
+        guard let data = UserDefaults.standard.data(forKey: layoutDefaultsKey),
+              let layout = try? JSONDecoder().decode(VideoLayout.self, from: data) else { return VideoLayout() }
+        return layout
     }
 
     // MARK: - Formatting

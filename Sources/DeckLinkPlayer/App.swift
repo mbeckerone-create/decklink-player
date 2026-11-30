@@ -24,6 +24,13 @@ struct DeckLinkPlayerApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Don't restore stale text-field contents from the last session; the layout is saved separately.
+        UserDefaults.standard.register(defaults: ["NSQuitAlwaysKeepsWindows": false])
+    }
+
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { false }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Needed when launched as a bare executable (e.g. `swift run`).
         NSApp.setActivationPolicy(.regular)

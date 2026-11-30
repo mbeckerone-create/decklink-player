@@ -6,6 +6,7 @@ import DeckLinkBridge
 struct ContentView: View {
     @EnvironmentObject var model: PlayerModel
     @State private var dropTargeted = false
+    @AppStorage("previewMode") private var previewMode = PreviewMode.output
 
     var body: some View {
         VStack(spacing: 0) {
@@ -15,10 +16,15 @@ struct ContentView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             Divider()
-            outputPanel
-                .padding(16)
+            VStack(spacing: 12) {
+                outputPanel
+                layoutPanel
+            }
+            .padding(16)
         }
-        .frame(minWidth: 820, minHeight: 620)
+        .frame(minWidth: 900, minHeight: 800)
+        .onAppear { model.preview.isActive = previewMode == .output }
+        .onChange(of: previewMode) { model.preview.isActive = $0 == .output }
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted, perform: handleDrop)
         .alert("Error", isPresented: Binding(
             get: { model.errorMessage != nil },
@@ -36,6 +42,10 @@ struct ContentView: View {
         ZStack {
             Color.black
             PlayerLayerView(player: model.player)
+                .opacity(previewMode == .source ? 1 : 0)
+            if previewMode == .output {
+                OutputPreviewView(preview: model.preview, outputSize: model.outputSize)
+            }
             if model.fileURL == nil {
                 VStack(spacing: 10) {
                     Image(systemName: "film")
@@ -49,6 +59,21 @@ struct ContentView: View {
                     .stroke(Color.accentColor, lineWidth: 3)
                     .padding(6)
             }
+            VStack {
+                HStack {
+                    Spacer()
+                    Picker("", selection: $previewMode) {
+                        Text("Output").tag(PreviewMode.output)
+                        Text("Source").tag(PreviewMode.source)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .help("Output shows exactly what goes to the DeckLink, layout applied")
+                }
+                Spacer()
+            }
+            .padding(8)
         }
         .frame(minHeight: 300)
     }
@@ -185,12 +210,6 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                if let mode = model.selectedMode, model.fileURL != nil,
-                   mode.width != Int(model.fileSize.width) || mode.height != Int(model.fileSize.height) {
-                    Text("File is \(Int(model.fileSize.width))×\(Int(model.fileSize.height)); it will be scaled to \(mode.width)×\(mode.height).")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
             }
             .padding(6)
         } label: {
@@ -203,6 +222,87 @@ struct ContentView: View {
         }
     }
 
+    // MARK: Layout
+
+    private var layoutPanel: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    Text("Scale")
+                    Picker("Scale", selection: Binding(get: { model.layout.mode }, set: { model.setScaleMode($0) })) {
+                        ForEach(ScaleMode.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 340)
+
+                    Spacer()
+
+                    Button("Load Preset…") { model.loadPreset() }
+                    Button("Save Preset…") { model.savePreset() }
+                }
+
+                HStack(spacing: 8) {
+                    Text("Output area").frame(width: 82, alignment: .leading)
+                    if model.layout.mode == .custom {
+                        numberField("X", $model.layout.dest.x)
+                        numberField("Y", $model.layout.dest.y)
+                        numberField("W", $model.layout.dest.width)
+                        numberField("H", $model.layout.dest.height)
+                        Button("Match Aspect") { model.matchDestAspect() }
+                            .help("Set H from W so the picture keeps its shape")
+                        Button("Full Frame") {
+                            model.layout.dest = PixelRect(x: 0, y: 0, width: Int(model.outputSize.width),
+                                                          height: Int(model.outputSize.height))
+                        }
+                    } else {
+                        let r = model.currentDestRect
+                        Text("X \(r.x)  Y \(r.y)  W \(r.width)  H \(r.height)")
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Text("(choose Custom to set exact pixels)")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 8) {
+                    Toggle("Crop source", isOn: $model.layout.cropEnabled)
+                        .frame(width: 104, alignment: .leading)
+                    Group {
+                        numberField("X", $model.layout.crop.x)
+                        numberField("Y", $model.layout.crop.y)
+                        numberField("W", $model.layout.crop.width)
+                        numberField("H", $model.layout.crop.height)
+                        Button("Reset") { model.resetCrop() }
+                            .disabled(model.fileURL == nil)
+                    }
+                    .disabled(!model.layout.cropEnabled)
+                    Spacer()
+                }
+
+                Text("Output raster \(Int(model.outputSize.width))×\(Int(model.outputSize.height)) (set by Mode). Source \(Int(model.fileSize.width))×\(Int(model.fileSize.height)). Everything outside the output area is black.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(6)
+        } label: {
+            Text("Layout / Video Wall")
+        }
+    }
+
+    private func numberField(_ label: String, _ value: Binding<Int>) -> some View {
+        HStack(spacing: 3) {
+            Text(label).foregroundStyle(.secondary)
+            TextField(label, value: value, format: .number.grouping(.never))
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 62)
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first else { return false }
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
@@ -210,6 +310,31 @@ struct ContentView: View {
             DispatchQueue.main.async { model.open(url) }
         }
         return true
+    }
+}
+
+enum PreviewMode: String {
+    case output, source
+}
+
+/// Live picture of the composited DeckLink output, letterboxed to the output raster's shape.
+struct OutputPreviewView: View {
+    @ObservedObject var preview: OutputPreview
+    let outputSize: CGSize
+
+    var body: some View {
+        ZStack {
+            if let image = preview.image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.medium)
+            } else {
+                Color(white: 0.05)
+            }
+        }
+        .aspectRatio(outputSize.width / max(outputSize.height, 1), contentMode: .fit)
+        .overlay(Rectangle().stroke(Color.white.opacity(0.25), lineWidth: 1))
+        .padding(.vertical, 6)
     }
 }
 
