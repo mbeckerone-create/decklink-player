@@ -9,7 +9,7 @@ ROOT="$(pwd)"
 APP_NAME="DeckLink Player"
 EXEC_NAME="DeckLinkPlayer"
 BUNDLE_ID="com.decklinkplayer.app"
-VERSION="1.0.0"
+VERSION="1.1.0"
 OUT="$ROOT/build"
 APP="$OUT/$APP_NAME.app"
 
